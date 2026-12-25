@@ -3,6 +3,7 @@ import logging
 import re
 import sys
 import time
+from html.parser import HTMLParser
 from sys import stdout
 
 import pyotp
@@ -26,6 +27,53 @@ logFormatter = logging.Formatter(
 consoleHandler = logging.StreamHandler(stdout)
 consoleHandler.setFormatter(logFormatter)
 logger.addHandler(consoleHandler)
+
+
+class _DnsRecordParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        class_names = set((attributes.get("class") or "").split())
+        if "zone-record" not in class_names:
+            return
+
+        host_match = re.search(
+            r"\bhost=(\d+)\b", attributes.get("data-label") or "")
+        zone = (attributes.get("data-zone") or "").strip().strip(".").lower()
+        name = (attributes.get("data-name") or "").strip().lower()
+        if not host_match or not zone or not name:
+            return
+
+        hostname = zone if name == "@" else f"{name}.{zone}"
+        self.records.append({
+            "host_id": host_match.group(1),
+            "hostname": hostname,
+            "zone": zone,
+        })
+
+
+def parse_dns_records(page_source):
+    """Parse the current my.noip.com DNS Records page."""
+    parser = _DnsRecordParser()
+    parser.feed(page_source)
+    pending_host_ids = set(
+        re.findall(r"/ajax/host/(\d+)/touch", page_source))
+
+    records = []
+    seen_host_ids = set()
+    for record in parser.records:
+        host_id = record["host_id"]
+        if host_id in seen_host_ids:
+            continue
+        seen_host_ids.add(host_id)
+        records.append({
+            **record,
+            "need_confirm": host_id in pending_host_ids,
+        })
+    return records
 
 
 class NoIPUpdater:
@@ -178,6 +226,11 @@ class NoIPUpdater:
         self.open_hosts_page()
         time.sleep(3)
 
+        records = parse_dns_records(self.browser.page_source)
+        if records:
+            self.update_dns_records(records)
+            return
+
         hosts = self.get_hosts()
         for host in hosts:
             host_name = self.get_host_link(host).text
@@ -196,6 +249,82 @@ class NoIPUpdater:
                 logger.info(
                     f"Host {host_name} is yet not due, remaining days to expire: {expiration_days}"
                 )
+
+    def update_dns_records(self, records):
+        for record in records:
+            host_id = record["host_id"]
+            hostname = record["hostname"]
+            if record["need_confirm"]:
+                logger.info(
+                    f"Host {hostname} needs confirmation; confirming host...")
+                self.touch_dns_record(host_id, hostname)
+                logger.info(f"Host confirmed: {hostname}")
+            else:
+                logger.info(
+                    f"Host {hostname} is active; confirmation is not due")
+
+    def touch_dns_record(self, host_id, hostname):
+        result = self.browser.execute_async_script(
+            """
+            const hostId = arguments[0];
+            const done = arguments[arguments.length - 1];
+            (async () => {
+                const endpoint = `/ajax/host/${hostId}/touch`;
+                const headers = {
+                    "Accept": "text/html;hx=1",
+                    "HX-Current-URL": window.location.href,
+                    "HX-Request": "true",
+                    "X-Requested-With": "XMLHttpRequest"
+                };
+                const meta = document.querySelector(
+                    'meta[name="csrf-token"]');
+                if (meta && meta.content) {
+                    headers["X-CSRF-TOKEN"] = meta.content;
+                } else {
+                    const cookie = document.cookie.split("; ")
+                        .find(value => value.startsWith("XSRF-TOKEN="));
+                    if (cookie) {
+                        headers["X-XSRF-TOKEN"] = decodeURIComponent(
+                            cookie.slice("XSRF-TOKEN=".length));
+                    }
+                }
+                const response = await fetch(endpoint, {
+                    method: "GET",
+                    credentials: "same-origin",
+                    headers
+                });
+                done({ok: response.ok, status: response.status});
+            })().catch(error => done({
+                ok: false,
+                status: 0,
+                error: String(error)
+            }));
+            """,
+            host_id,
+        )
+        if not result or not result.get("ok"):
+            error = result.get("error") if result else None
+            status = result.get("status") if result else None
+            raise Exception(
+                f"Failed to confirm host {hostname} "
+                f"(host ID {host_id}, status {status}: {error})")
+
+        # Reload after the HTMX request and require the server-rendered page
+        # to remove the confirmation action before reporting success.
+        self.browser.get(HOST_URL)
+        time.sleep(3)
+        updated_records = parse_dns_records(self.browser.page_source)
+        updated = next(
+            (record for record in updated_records
+             if record["host_id"] == host_id),
+            None,
+        )
+        if updated is None or updated["need_confirm"]:
+            raise Exception(
+                f"No-IP did not confirm host {hostname} "
+                f"(host ID {host_id})")
+        self.browser.save_screenshot(
+            f"{SCREENSHOTS_PATH}/{hostname}-results.png")
 
     def update_host(self, host_button, host_name):
         logger.info(f"Updating {host_name}")
