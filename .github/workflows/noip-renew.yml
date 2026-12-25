@@ -9,17 +9,24 @@ on:
 jobs:
   renew:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Run No-IP Renewal
         env:
           NOIP_USERNAME: ${{ secrets.NOIP_USERNAME }}
           NOIP_PASSWORD: ${{ secrets.NOIP_PASSWORD }}
           NOIP_TOTP_SECRET: ${{ secrets.NOIP_TOTP_SECRET }}
         run: |
-          # Ensure the screenshots directory exists
+          set -euo pipefail
           mkdir -p ${{ github.workspace }}/screenshots
-          docker run --rm -v ${{ github.workspace }}/screenshots:/app/screenshots kirbah/noip-renew:latest \
+          docker build -t noip-renew:local .
+          docker run --rm \
+            -v ${{ github.workspace }}/screenshots:/app/screenshots \
+            noip-renew:local \
             -u "$NOIP_USERNAME" -p "$NOIP_PASSWORD" -s "$NOIP_TOTP_SECRET" -d DEBUG
 
       - name: Upload Screenshots (if any)

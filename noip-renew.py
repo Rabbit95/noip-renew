@@ -1,6 +1,7 @@
 import argparse
 import logging
 import re
+import sys
 import time
 from sys import stdout
 
@@ -8,8 +9,11 @@ import pyotp
 from selenium import webdriver
 from selenium.common.exceptions import (NoSuchElementException,
                                         ElementNotInteractableException,
-                                        TimeoutException)
+                                        StaleElementReferenceException,
+                                        TimeoutException, WebDriverException)
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from constants import HOST_URL, LOGIN_URL, SCREENSHOTS_PATH, USER_AGENT, OTP_LENGTH
 
@@ -34,7 +38,10 @@ class NoIPUpdater:
     ):
         self.username = username
         self.password = password
-        self.totp_secret = totp_secret
+        # Setup pages commonly group the Base32 key with spaces or dashes.
+        self.totp_secret = "".join(
+            character for character in totp_secret.strip().upper()
+            if character not in " -")
         self.https_proxy = https_proxy
         self.browser = self._init_browser()
 
@@ -57,48 +64,92 @@ class NoIPUpdater:
 
     def _fill_credentials(self):
         logger.info("Filling username and password...")
-        ele_usr = self.browser.find_element("name", "username")
-        ele_pwd = self.browser.find_element("name", "password")
+        ele_usr = WebDriverWait(self.browser, 30).until(
+            EC.visibility_of_element_located((By.NAME, "username")))
+        ele_pwd = WebDriverWait(self.browser, 30).until(
+            EC.visibility_of_element_located((By.NAME, "password")))
         try:
+            ele_usr.clear()
+            ele_pwd.clear()
             ele_usr.send_keys(self.username)
             ele_pwd.send_keys(self.password)
-        except (NoSuchElementException, ElementNotInteractableException) as e:
+        except (NoSuchElementException, ElementNotInteractableException,
+                WebDriverException) as e:
             logger.error(
                 f"Error filling credentials: {e}, element: {ele_usr or ele_pwd}")
             raise Exception(f"Failed while inserting credentials: {e}")
 
     def _solve_captcha(self):
-        logger.info("Solving captcha...")
+        logger.info("Submitting login form...")
         try:
             if logger.level == logging.DEBUG:
                 self.browser.save_screenshot(
                     f"{SCREENSHOTS_PATH}/captcha_screen.png")
-            self.browser.find_element(By.ID, "clogs-captcha-button").click()
-        except (NoSuchElementException, ElementNotInteractableException) as e:
-            logger.error(f"Error clicking captcha button: {e}")
-            raise Exception(f"Failed while trying to solve captcha: {e}")
+            button = WebDriverWait(self.browser, 30).until(
+                EC.presence_of_element_located(
+                    (By.ID, "clogs-captcha-button")))
+            # The site has sticky banners that can cover the lower part of the
+            # login form. Scroll the button into view and invoke its click
+            # handler directly so a banner cannot intercept the pointer event.
+            self.browser.execute_script(
+                "arguments[0].scrollIntoView({block: 'center'});", button)
+            time.sleep(1)
+            self.browser.execute_script("arguments[0].click();", button)
+        except (NoSuchElementException, ElementNotInteractableException,
+                WebDriverException, TimeoutException) as e:
+            logger.error(f"Error submitting login form: {e}")
+            raise Exception(f"Failed while submitting login form: {e}")
 
     def _fill_otp(self):
         logger.info("Filling OTP...")
         if logger.level == logging.DEBUG:
             self.browser.save_screenshot(f"{SCREENSHOTS_PATH}/otp_screen.png")
-        otp = pyotp.TOTP(self.totp_secret).now()
+        pos = None
         try:
+            WebDriverWait(self.browser, 30).until(
+                EC.visibility_of_element_located((By.ID, "totp-input")))
+            otp = pyotp.TOTP(self.totp_secret).now()
+            inputs = WebDriverWait(self.browser, 10).until(
+                lambda browser: browser.find_elements(
+                    By.XPATH, '//*[@id="totp-input"]/input') or False)
+            if len(inputs) != OTP_LENGTH:
+                raise Exception(
+                    f"Expected {OTP_LENGTH} OTP inputs, found {len(inputs)}")
             for pos in range(OTP_LENGTH):
-                otp_elem = self.browser.find_element(
-                    By.XPATH,
-                    '//*[@id="totp-input"]/input' + str([pos + 1]),
-                )
-                otp_elem.send_keys(otp[pos])
-        except (NoSuchElementException, ElementNotInteractableException) as e:
+                inputs[pos].send_keys(otp[pos])
+        except (NoSuchElementException, ElementNotInteractableException,
+                TimeoutException, WebDriverException) as e:
             logger.error(f"Error filling OTP code: {e}, position: {pos}")
             raise Exception(f"Failed while filling OTP: {e}")
         try:
-            self.browser.find_element(
-                By.XPATH, "//input[@value='Verify']").click()
-        except (NoSuchElementException, ElementNotInteractableException) as e:
+            verify = WebDriverWait(self.browser, 10).until(
+                EC.presence_of_element_located(
+                    (By.XPATH, "//input[@value='Verify']")))
+            self.browser.execute_script("arguments[0].click();", verify)
+        except (NoSuchElementException, ElementNotInteractableException,
+                TimeoutException, WebDriverException) as e:
             logger.error(f"Error clicking verify button: {e}")
             raise Exception(f"Failed while verifying OTP: {e}")
+        try:
+            def verification_finished(browser):
+                try:
+                    if "/2fa/verify" not in browser.current_url:
+                        return True
+                    body_text = browser.find_element(
+                        By.TAG_NAME, "body").text
+                    return "Invalid Code" in body_text or "Too Many" in body_text
+                except (StaleElementReferenceException, WebDriverException):
+                    return False
+
+            WebDriverWait(self.browser, 30).until(verification_finished)
+        except TimeoutException:
+            raise Exception("Timed out waiting for the TOTP verification result")
+        body_text = self.browser.find_element(By.TAG_NAME, "body").text
+        if "Invalid Code" in body_text:
+            raise Exception("No-IP rejected the TOTP code")
+        if "Too Many" in body_text:
+            raise Exception("No-IP rate-limited TOTP verification")
+        logger.info("Two-factor authentication succeeded")
 
     def login(self):
         logger.info(f"Opening {LOGIN_URL} ...")
@@ -232,9 +283,10 @@ if __name__ == "__main__":
     # Set debug level
     logger.setLevel(logging.DEBUG if args["debug"] else logging.INFO)
 
-    NoIPUpdater(
+    return_code = NoIPUpdater(
         args["username"],
         args["password"],
         args["totp_secret"],
         args["https_proxy"],
     ).run()
+    sys.exit(return_code)
